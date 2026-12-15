@@ -70,7 +70,13 @@ agents:
     enabled: true
 ```
 
-Set the key in your shell (paste the worker's `API_SERVER_KEY` from its `.env`):
+Set the key in your shell. The key is on the **worker** machine, in its Hermes `.env` file:
+
+- Linux / macOS: `~/.hermes/.env`
+- Windows: `%LOCALAPPDATA%\hermes\.env`
+- If you set `HERMES_HOME`, the file is `.env` inside that folder.
+
+Open the file, find the line starting with `API_SERVER_KEY=`, and copy the value after the `=` (no quotes). Then, on the master:
 
 ```bash
 export HERMES_WORKER_A_API_KEY='paste-key-here'
