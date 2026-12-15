@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+agents.yaml
+runs.json
+*.tmp
+.DS_Store

@@ -1,0 +1,33 @@
+# Troubleshooting
+
+Run `delegate.py health` first. Most problems show up there.
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `registry not found` | No `agents.yaml` yet | Run `./install.sh`, then edit `~/.hermes/delegation/agents.yaml`. |
+| `install PyYAML ... or use a JSON registry` | The YAML file was read without PyYAML | `pip install pyyaml`, or write the registry as JSON. |
+| `url must start with https://` | Plain HTTP to a non-local host | Publish the worker with `tailscale serve --https=443` and use the `https://<machine>.<tailnet>.ts.net` URL. |
+| `url must not contain credentials` / query | URL includes user info, `?`, or `#` | Use the bare base URL. |
+| `redirect refused (HTTP 30x)` | The worker URL redirects | Use the exact final URL. The client never follows redirects. |
+| `cannot reach worker` | Tailscale is down, the serve mapping is missing, or the gateway is not running | `tailscale status`, `tailscale serve status`, and check the worker gateway. |
+| `request timed out` | Worker is slow or unreachable | Raise `timeout_seconds` (max 120) or check the worker. |
+| `environment variable X is not set` | The key is not exported in this shell | `export X=...` in the master's environment. |
+| `HTTP 401: authentication failed` | Wrong key for that worker | Match the worker's `API_SERVER_KEY` exactly; the CLI never prints it. |
+| `HTTP 403` | Key lacks permission | Check the worker's API key configuration. |
+| `refusing to run; worker has toolsets enabled` | Worker is not reasoning-only, or Hermes re-added a platform toolset to the empty list | Set `platform_toolsets.api_server: []` on the worker, restart it, and check `health` again. Inspect the names it lists in `/v1/toolsets` (`enabled: true`). |
+| `worker does not advertise run submission` | Hermes version lacks `/v1/runs` | Upgrade the worker's Hermes. |
+| `HTTP 409: idempotency key was already used` | Same `--idempotency-key` with a different task | Use a new key for a new task. |
+| `HTTP 429` | Worker is at `max_concurrent_runs` | Wait and retry with the same `--idempotency-key`. |
+| `still running` (exit 3) | Wait ended before the worker finished | `status <local_id>` later. Do not resubmit. |
+| `no local run matches` | Unknown id | `runs.json` only holds runs started from this master. Use the full `run_id`, or check the worker. |
+| `runs.json is corrupt` | Interrupted write or manual edit | Move the file aside. Local history resets; worker runs are unaffected. |
+| `refusing to overwrite` / `refusing to remove` (installer) | The skill directory has no marker file | Something else lives there. Move it aside, then retry. |
+
+## Checking the worker by hand
+
+```bash
+curl -s https://<worker>.ts.net/health
+curl -s -H "Authorization: Bearer $HERMES_WORKER_A_API_KEY" https://<worker>.ts.net/v1/toolsets
+```
+
+Do not paste your key into a shared terminal, issue, or log.
