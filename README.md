@@ -58,17 +58,9 @@ cd hermes-remote-delegation
 ./install.sh
 ```
 
-### 4. Add the worker
+The installer asks for your worker's **name** and **URL** and saves them to `~/.hermes/delegation/agents.yaml`. It never asks for the key. Skip the prompt by pressing Enter, and edit `agents.yaml` by hand later (see `agents.example.yaml`).
 
-Edit `~/.hermes/delegation/agents.yaml`:
-
-```yaml
-agents:
-  - name: worker-a
-    url: https://worker-a.your-tailnet.ts.net
-    key_env: HERMES_WORKER_A_API_KEY
-    enabled: true
-```
+### 4. Add the key
 
 Set the key in your shell. The key is on the **worker** machine, in its Hermes `.env` file:
 
