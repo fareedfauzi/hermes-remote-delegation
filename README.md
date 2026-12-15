@@ -1,7 +1,7 @@
 # hermes-remote-delegation
 
 A small, community **Hermes Agent skill** that lets one Hermes install hand
-**reasoning-only** tasks to another Hermes install on a different machine, over
+tasks to another Hermes install on a different machine, over
 Tailscale, using the worker's native Hermes API Server.
 
 It is a skill, not a plugin, server, or orchestrator. It has no database, no
@@ -38,14 +38,17 @@ sequenceDiagram
 8. [Run a delegated task](#7-run-a-delegated-task)
 9. [Check, cancel, and retry](#8-check-cancel-and-retry)
 10. [Uninstall](#9-uninstall)
-11. [Troubleshooting](docs/troubleshooting.md)
+11. [Tools mode: workers that run tools](#tools-mode-workers-that-run-tools)
+12. [Discovering workers](#discovering-workers)
+13. [Troubleshooting](docs/troubleshooting.md)
 
 ## What it does (and does not do)
 
 | Does | Does not |
 | --- | --- |
-| Sends text tasks to an enabled worker's `/v1/runs` | Let the worker run tools, commands, or file operations |
-| Checks the worker's live `/v1/toolsets` and refuses to run if any toolset is enabled | Discover workers automatically |
+| Sends text tasks to an enabled worker's `/v1/runs` | Let a `reasoning` worker run tools (that is the default; see [Tools mode](#tools-mode-workers-that-run-tools)) |
+| Checks the worker's live `/v1/toolsets` against the worker's mode and refuses to run on a mismatch | Let a worker run a toolset that is not in its `allow_toolsets` |
+| `discover` finds Hermes API servers on your online tailnet peers (read-only, sends no key) | Enable discovered workers automatically; you review and enable each one |
 | Reads a per-worker Bearer key from an environment variable | Store or print API keys |
 | Refuses plain HTTP except for `localhost` | Use Tailscale Funnel or any public exposure |
 | Uses `Idempotency-Key` so a retried submission returns the same run | Replace Hermes' own session or memory handling |
@@ -186,11 +189,53 @@ The tests start a local mock of the Hermes API Server endpoints on `127.0.0.1`. 
 
 See the points in [step 2](#2-prepare-the-worker) and the rules in `SKILL.md`. In short: HTTPS with certificate verification, redirects are refused, plain HTTP only on localhost, keys only from environment variables, and no task text is logged beyond the local run record. Report security issues privately to the maintainer rather than in a public issue.
 
+## Tools mode: workers that run tools
+
+The default worker is `reasoning`: it exposes no toolsets, so it can only think and answer. To let a worker run tools (terminal commands, file reads and writes, web search, and so on), opt in per worker in two places. Both must agree, and the master checks the worker's live list before every run.
+
+**1. On the worker**, list the toolsets it may use in `config.yaml` (names come from Hermes' toolset list, for example `terminal`, `file`, `web`):
+
+```yaml
+platform_toolsets:
+  api_server: [terminal, file]
+```
+
+Then restart the gateway (`hermes gateway run --replace`).
+
+Do not re-run `install-worker` on a tools worker: it sets `api_server: []` and would remove the toolsets you enabled. Edit `platform_toolsets` by hand instead.
+
+**2. On the master**, mark the worker in `agents.yaml` and list the same toolsets as the most it may expose:
+
+```yaml
+  - name: worker-b
+    url: https://worker-b.your-tailnet.ts.net
+    key_env: HERMES_WORKER_B_API_KEY
+    enabled: true
+    mode: tools
+    allow_toolsets: [terminal, file]
+```
+
+If the worker reports any toolset that is not in `allow_toolsets`, `run` refuses with the name of the extra toolset and sends nothing.
+
+### Approvals: read this before you enable tools
+
+The API server is an unattended platform. Hermes' default is `approvals.unattended_mode: deny`, which blocks dangerous commands instantly rather than waiting for a person. That is the safe default and it is what you get if you do nothing. Changing it to `approve` lets the worker run commands that Hermes would otherwise flag, with nobody watching. Only do that on a machine you control, and only if you accept that a bad task can run arbitrary commands there.
+
+## Discovering workers
+
+```bash
+python3 ~/.hermes/skills/autonomous-ai-agents/remote-delegation/delegate.py discover
+```
+
+`discover` runs `tailscale status --json`, probes `https://<name>/health` on each online peer (no key is sent), and keeps only peers that answer with `"platform": "hermes-agent"`. It prints each one with a registry snippet set to `enabled: false`. Copy the snippet you want into `agents.yaml`, set an environment variable for its key, and run `health` before you enable it. Set `TAILSCALE_BIN` or pass `--tailscale PATH` if `tailscale` is not on `PATH`.
+
 ## Limitations
 
 - Reasoning-only is enforced by configuration on the worker plus a check by the master before each run. The master cannot force a remote Hermes to disable its tools. `health` and `run` refuse only when the worker reports enabled toolsets, and Hermes may re-add platform toolsets to an empty list, so verify with `health` after any worker change.
+- In `tools` mode, the master checks only that the worker's live toolsets are a subset of `allow_toolsets`. What a tool actually does is decided by the worker's Hermes, its approval settings, and its filesystem and shell access. Treat a tools worker as a machine you would give a shell to.
 - No streaming of progress. `run` polls the run status.
-- No automatic worker discovery, retries of failed runs, or load balancing.
+- `discover` lists candidates; it does not enable them. It only probes peers that Tailscale reports as online.
+- No retries of failed runs, or load balancing.
 - Live cross-machine behaviour depends on your Hermes version. The endpoints used here were checked against the Hermes source (`gateway/platforms/api_server.py`, `api_server_runs.py`); behaviour may change between releases.
 
 ## License

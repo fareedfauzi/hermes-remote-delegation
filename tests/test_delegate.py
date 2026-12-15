@@ -31,7 +31,7 @@ KEY_ENV = "HERMES_MOCK_WORKER_API_KEY"
 
 class MockState:
     def __init__(self):
-        self.toolsets_enabled = False
+        self.enabled_toolsets = []   # names the mock worker reports as enabled
         self.polls_before_done = 1
         self.runs = {}          # run_id -> dict(status, polls, input)
         self.idem = {}          # key -> (body_input, run_id)
@@ -77,7 +77,8 @@ def make_handler(state: MockState):
                 return self._send(200, {"features": {
                     "run_submission": True, "runs_idempotency": {"supported": True}}})
             if self.path == "/v1/toolsets":
-                data = [{"name": "terminal", "enabled": state.toolsets_enabled, "tools": []}]
+                names = ["terminal", "file", "web"]
+                data = [{"name": n, "enabled": n in state.enabled_toolsets, "tools": []} for n in names]
                 return self._send(200, {"object": "list", "data": data})
             if self.path.startswith("/v1/runs/") and not self.path.endswith("/events"):
                 run_id = self.path.rsplit("/", 1)[-1]
@@ -263,7 +264,7 @@ class CliTests(DelegateTestCase):
         self.assertEqual(self.worker.state.post_count, 0)
 
     def test_enabled_toolsets_refuse_the_run(self):
-        self.worker.state.toolsets_enabled = True
+        self.worker.state.enabled_toolsets = ["terminal"]
         code, _, err = self.cli("run", "mock-worker", "hi")
         self.assertEqual(code, 2)
         self.assertIn("toolsets enabled", err)
@@ -359,6 +360,127 @@ class CliTests(DelegateTestCase):
         code, _, err = self.cli("run", "ghost", "hi")
         self.assertEqual(code, 2)
         self.assertIn("unknown agent", err)
+
+
+class PolicyTests(DelegateTestCase):
+    def agent(self, **overrides):
+        base = dict(name="w", url="https://w.example", key_env=KEY_ENV, enabled=True,
+                    timeout=5, mode="reasoning", allow_toolsets=())
+        base.update(overrides)
+        return delegate.Agent(**base)
+
+    def test_reasoning_mode_allows_only_zero_toolsets(self):
+        self.assertIsNone(delegate.policy_violation(self.agent(), []))
+        self.assertIn("toolsets enabled", delegate.policy_violation(self.agent(), ["terminal"]))
+
+    def test_tools_mode_allows_listed_toolsets_only(self):
+        agent = self.agent(mode="tools", allow_toolsets=("terminal", "file"))
+        self.assertIsNone(delegate.policy_violation(agent, []))
+        self.assertIsNone(delegate.policy_violation(agent, ["terminal", "file"]))
+        problem = delegate.policy_violation(agent, ["terminal", "web"])
+        self.assertIn("not in allow_toolsets: web", problem)
+
+    def test_registry_mode_validation(self):
+        cases = [
+            ({"mode": "root"}, "mode must be one of"),
+            ({"allow_toolsets": ["terminal"]}, "requires mode: tools"),
+            ({"mode": "tools"}, "needs a non-empty allow_toolsets"),
+            ({"mode": "tools", "allow_toolsets": ["Bad Name"]}, "invalid toolset name"),
+            ({"mode": "tools", "allow_toolsets": "terminal"}, "must be a list"),
+        ]
+        for extra, msg in cases:
+            with self.subTest(extra=extra):
+                entry = {"name": "w", "url": "https://w.example", "key_env": KEY_ENV, "enabled": True}
+                entry.update(extra)
+                self.config.write_text(json.dumps({"agents": [entry]}))
+                with self.assertRaisesRegex(delegate.DelegateError, msg):
+                    delegate.load_registry(self.config)
+
+    def test_tools_mode_run_succeeds_when_toolsets_are_allowed(self):
+        entries = [{"name": "mock-worker", "url": self.worker.url, "key_env": KEY_ENV,
+                    "enabled": True, "timeout_seconds": 5, "mode": "tools",
+                    "allow_toolsets": ["terminal", "file"]}]
+        self.config.write_text(json.dumps({"agents": entries}))
+        self.worker.state.enabled_toolsets = ["terminal"]
+        code, out, err = self.cli("run", "mock-worker", "list files", "--timeout", "30")
+        self.assertEqual(code, 0, err)
+        self.assertIn("status=completed", out)
+
+    def test_tools_mode_run_refuses_unlisted_toolset(self):
+        entries = [{"name": "mock-worker", "url": self.worker.url, "key_env": KEY_ENV,
+                    "enabled": True, "timeout_seconds": 5, "mode": "tools",
+                    "allow_toolsets": ["terminal"]}]
+        self.config.write_text(json.dumps({"agents": entries}))
+        self.worker.state.enabled_toolsets = ["terminal", "web"]
+        code, _, err = self.cli("run", "mock-worker", "hi")
+        self.assertEqual(code, 2)
+        self.assertIn("not in allow_toolsets: web", err)
+        self.assertEqual(self.worker.state.post_count, 0)
+
+
+class DiscoveryTests(unittest.TestCase):
+    STATUS = {
+        "Self": {"DNSName": "master.tail1234.ts.net.", "HostName": "master", "Online": True},
+        "Peer": {
+            "p1": {"DNSName": "worker-a.tail1234.ts.net.", "HostName": "worker-a", "OS": "linux", "Online": True},
+            "p2": {"DNSName": "worker-b.tail1234.ts.net.", "HostName": "worker-b", "OS": "windows", "Online": True},
+            "p3": {"DNSName": "offline.tail1234.ts.net.", "HostName": "offline", "OS": "linux", "Online": False},
+            "p4": {"DNSName": "plain-web.tail1234.ts.net.", "HostName": "plain-web", "OS": "linux", "Online": True},
+        },
+    }
+
+    def probe(self, url):
+        if url == "https://worker-a.tail1234.ts.net":
+            return {"status": "ok", "platform": "hermes-agent", "version": "1.2.3"}
+        if url == "https://worker-b.tail1234.ts.net":
+            return {"status": "ok", "platform": "hermes-agent", "version": "1.2.4"}
+        if url == "https://plain-web.tail1234.ts.net":
+            return {"status": "ok", "platform": "something-else"}
+        return None
+
+    def test_finds_only_online_hermes_peers(self):
+        seen = []
+
+        def probe(url):
+            seen.append(url)
+            return self.probe(url)
+
+        found = delegate.discover(self.STATUS, probe=probe)
+        self.assertEqual([w["host"] for w in found], ["worker-a", "worker-b"])
+        self.assertNotIn("https://offline.tail1234.ts.net", seen)  # offline peers never probed
+        self.assertNotIn("https://master.tail1234.ts.net", seen)   # self is not a peer
+
+    def test_probe_sends_no_key(self):
+        with mock.patch.dict(os.environ, {KEY_ENV: TOKEN}):
+            with mock.patch.object(delegate, "_OPENER") as opener:
+                opener.open.side_effect = delegate.urllib.error.URLError("down")
+                self.assertIsNone(delegate.probe_health("https://worker-a.tail1234.ts.net"))
+                req = opener.open.call_args[0][0]
+                self.assertIsNone(req.get_header("Authorization"))
+
+    def test_cli_prints_candidates_disabled_with_snippet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "tailscale"
+            fake.write_text("#!/bin/sh\nprintf '%s' '" + json.dumps(self.STATUS) + "'\n")
+            fake.chmod(0o755)
+            out, err = io.StringIO(), io.StringIO()
+            missing = Path(tmp) / "none.yaml"
+            with mock.patch.object(delegate, "probe_health", side_effect=self.probe):
+                code = delegate.main(["--config", str(missing), "discover", "--tailscale", str(fake)],
+                                     out=out, err=err)
+        text = out.getvalue()
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn("worker-a", text)
+        self.assertIn("enabled: false", text)
+        self.assertIn("key_env: HERMES_WORKER_A_API_KEY", text)
+        self.assertNotIn("plain-web", text)
+
+    def test_missing_tailscale_is_a_clean_error(self):
+        out, err = io.StringIO(), io.StringIO()
+        code = delegate.main(["--config", "/nonexistent.yaml", "discover",
+                              "--tailscale", "/nonexistent/tailscale"], out=out, err=err)
+        self.assertEqual(code, 2)
+        self.assertIn("tailscale not found", err.getvalue())
 
 
 class SkillPackagingTests(unittest.TestCase):

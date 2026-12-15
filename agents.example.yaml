@@ -1,14 +1,19 @@
 # Copy to ~/.hermes/delegation/agents.yaml (chmod 600). Never put tokens here:
 # each worker's Bearer token is read from the environment variable named in key_env.
 #
-# Workers are disabled by default. Set enabled: true only for machines you control
-# and that are configured for reasoning-only work (platform_toolsets.api_server: []).
+# Workers are disabled by default. Set enabled: true only for machines you control.
+# mode: reasoning (default) requires platform_toolsets.api_server: [] on the worker.
+# mode: tools allows only the toolsets listed in allow_toolsets; the worker must list
+# the same names in platform_toolsets.api_server. See README "Tools mode".
 agents:
   - name: worker-a
     url: https://worker-a.your-tailnet.ts.net        # HTTPS via `tailscale serve --https=443`; no Funnel
     key_env: HERMES_WORKER_A_API_KEY                  # export this in the master's environment
     enabled: false
     timeout_seconds: 20
+    # mode: reasoning                                 # default: zero toolsets on the worker
+    # mode: tools                                     # opt-in: worker may expose only these
+    # allow_toolsets: [terminal, file]
 
   # Local development only: plain HTTP is accepted for localhost/127.0.0.1/::1.
   - name: local-mock

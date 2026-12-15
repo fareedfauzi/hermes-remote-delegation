@@ -14,7 +14,12 @@ Run `delegate.py health` first. Most problems show up there.
 | `environment variable X is not set` | The key is not exported in this shell | `export X=...` in the master's environment. |
 | `HTTP 401: authentication failed` | Wrong key for that worker | Match the worker's `API_SERVER_KEY` exactly; the CLI never prints it. |
 | `HTTP 403` | Key lacks permission | Check the worker's API key configuration. |
-| `refusing to run; worker has toolsets enabled` | Worker is not reasoning-only, or Hermes re-added a platform toolset to the empty list | Set `platform_toolsets.api_server: []` on the worker, restart it, and check `health` again. Inspect the names it lists in `/v1/toolsets` (`enabled: true`). |
+| `refusing to run; worker has toolsets enabled` | A `reasoning` worker (the default) reports enabled toolsets, or Hermes re-added a platform toolset to the empty list | Set `platform_toolsets.api_server: []` on the worker, restart it, and check `health` again. To allow tools instead, set `mode: tools` and `allow_toolsets` on the master (README "Tools mode"). |
+| `refusing to run; worker has toolsets not in allow_toolsets` | A `tools` worker exposes a toolset you did not allow | Remove it on the worker's `platform_toolsets.api_server`, or add it to `allow_toolsets` if you want it. |
+| `allow_toolsets requires mode: tools` / `mode: tools needs a non-empty allow_toolsets` / `mode must be one of` | Invalid registry entry | Fix `mode` and `allow_toolsets` in `agents.yaml`; `reasoning` takes no allow list. |
+| `tailscale not found` (discover) | Tailscale CLI not on `PATH` | Install Tailscale, or pass `--tailscale PATH` or set `TAILSCALE_BIN`. |
+| `tailscale status --json failed` (discover) | Tailscale is stopped or logged out | Run `tailscale status`, then `tailscale up`. |
+| `no Hermes API servers found` (discover) | No online peer serves the API over HTTPS | On each worker run `tailscale serve --bg --https=443 http://127.0.0.1:8642` and restart Hermes. |
 | `worker does not advertise run submission` | Hermes version lacks `/v1/runs` | Upgrade the worker's Hermes. |
 | `HTTP 409: idempotency key was already used` | Same `--idempotency-key` with a different task | Use a new key for a new task. |
 | `HTTP 429` | Worker is at `max_concurrent_runs` | Wait and retry with the same `--idempotency-key`. |

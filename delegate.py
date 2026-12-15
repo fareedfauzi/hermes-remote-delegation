@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""hermes-remote-delegation: send reasoning-only tasks to other Hermes Agent installs.
+"""hermes-remote-delegation: send tasks to other Hermes Agent installs over Tailscale.
 
 Talks to each worker's native Hermes API Server (/health, /v1/capabilities,
 /v1/toolsets, /v1/runs, /v1/runs/{id}, /v1/runs/{id}/stop). Standard library only;
@@ -15,6 +15,7 @@ import json
 import os
 import re
 import ssl
+import subprocess
 import sys
 import time
 import urllib.error
@@ -28,6 +29,9 @@ from typing import Any, Callable, Optional
 TERMINAL_STATES = frozenset({"completed", "failed", "cancelled", "interrupted"})
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+TOOLSET_RE = re.compile(r"^[a-z][a-z_]{0,31}$")
+MODES = ("reasoning", "tools")
+DISCOVER_TIMEOUT = 5
 MAX_TASK_BYTES = 16_000
 MAX_RESPONSE_BYTES = 1_000_000
 MAX_STATE_RUNS = 200
@@ -49,6 +53,10 @@ class Agent:
     key_env: str
     enabled: bool
     timeout: int
+    # "reasoning": the worker must expose zero toolsets (the default).
+    # "tools": the worker may expose only the toolsets listed in allow_toolsets.
+    mode: str = "reasoning"
+    allow_toolsets: tuple = ()
 
 
 @dataclass
@@ -120,12 +128,28 @@ def load_registry(path: Path) -> dict[str, Agent]:
             raise DelegateError(f"{name}: key_env must name an environment variable (e.g. HERMES_{name.upper()}_API_KEY)")
         timeout = int(raw.get("timeout_seconds", DEFAULT_TIMEOUT))
         timeout = min(max(timeout, 1), 120)
+        mode = str(raw.get("mode", "reasoning"))
+        if mode not in MODES:
+            raise DelegateError(f"{name}: mode must be one of {', '.join(MODES)} (got {mode!r})")
+        allow_raw = raw.get("allow_toolsets") or []
+        if not isinstance(allow_raw, list):
+            raise DelegateError(f"{name}: allow_toolsets must be a list of toolset names")
+        allow = tuple(str(t) for t in allow_raw)
+        bad = [t for t in allow if not TOOLSET_RE.match(t)]
+        if bad:
+            raise DelegateError(f"{name}: invalid toolset name(s) in allow_toolsets: {bad}")
+        if mode == "reasoning" and allow:
+            raise DelegateError(f"{name}: allow_toolsets requires mode: tools (reasoning workers have none)")
+        if mode == "tools" and not allow:
+            raise DelegateError(f"{name}: mode: tools needs a non-empty allow_toolsets list")
         agents[name] = Agent(
             name=name,
             url=validate_url(name, str(raw.get("url", ""))),
             key_env=key_env,
             enabled=raw.get("enabled") is True,
             timeout=timeout,
+            mode=mode,
+            allow_toolsets=allow,
         )
     return agents
 
@@ -271,17 +295,32 @@ def validate_idempotency_key(key: str) -> str:
 
 # ---------------------------------------------------------------- operations
 
-def check_reasoning_only(agent: Agent) -> None:
-    """Fail closed unless the worker reports zero enabled toolsets and supports run submission."""
+def policy_violation(agent: Agent, enabled: list) -> Optional[str]:
+    """Return why the worker's live toolsets break this agent's mode, or None if they comply."""
+    names = [str(n) for n in enabled]
+    if agent.mode == "reasoning":
+        if names:
+            return (f"refusing to run; worker has toolsets enabled: {', '.join(names)}. "
+                    "Set platform_toolsets.api_server: [] on the worker and restart it, "
+                    "or set mode: tools for this worker in the registry.")
+        return None
+    extra = [n for n in names if n not in agent.allow_toolsets]
+    if extra:
+        return (f"refusing to run; worker has toolsets not in allow_toolsets: {', '.join(extra)}. "
+                "Remove them on the worker, or add them to allow_toolsets in the registry.")
+    return None
+
+
+def check_worker_policy(agent: Agent) -> None:
+    """Fail closed unless the worker supports run submission and its live toolsets match the mode."""
     caps = _expect(agent, request(agent, "GET", "/v1/capabilities"), (200,))
     if not (isinstance(caps, dict) and caps.get("features", {}).get("run_submission") is True):
         raise DelegateError(f"{agent.name}: worker does not advertise run submission")
     toolsets = _expect(agent, request(agent, "GET", "/v1/toolsets"), (200,))
     enabled = [t.get("name") for t in (toolsets or {}).get("data", []) if t.get("enabled")]
-    if enabled:
-        raise DelegateError(
-            f"{agent.name}: refusing to run; worker has toolsets enabled: {', '.join(map(str, enabled))}. "
-            "Set platform_toolsets.api_server: [] on the worker and restart it.")
+    problem = policy_violation(agent, enabled)
+    if problem:
+        raise DelegateError(f"{agent.name}: {problem}")
 
 
 def submit_run(agent: Agent, task: str, idem_key: str) -> tuple[str, bool]:
@@ -316,9 +355,9 @@ def wait_for_run(agent: Agent, run_id: str, timeout: float,
 
 
 def cmd_list(agents: dict[str, Agent], out) -> int:
-    print(f"{'NAME':<20} {'ENABLED':<8} {'KEY SET':<8} URL", file=out)
+    print(f"{'NAME':<20} {'ENABLED':<8} {'MODE':<10} {'KEY SET':<8} URL", file=out)
     for agent in agents.values():
-        print(f"{agent.name:<20} {str(agent.enabled).lower():<8} "
+        print(f"{agent.name:<20} {str(agent.enabled).lower():<8} {agent.mode:<10} "
               f"{'yes' if os.environ.get(agent.key_env) else 'no':<8} {agent.url}", file=out)
     return EXIT_OK
 
@@ -337,8 +376,9 @@ def cmd_health(agents: dict[str, Agent], names: list[str], out) -> int:
                 toolsets = _expect(agent, request(agent, "GET", "/v1/toolsets"), (200,))
                 enabled = [t.get("name") for t in toolsets.get("data", []) if t.get("enabled")]
                 line += f" idempotency={'yes' if idem else 'no'} enabled_toolsets={enabled or 'none'}"
-                if enabled:
-                    line += "  WARN: reasoning-only policy will refuse runs"
+                problem = policy_violation(agent, enabled)
+                if problem:
+                    line += f"  WARN: runs will be refused ({problem.split(';')[0]})"
             else:
                 line += f" (auth skipped: {agent.key_env} not set)"
             print(line, file=out)
@@ -353,7 +393,7 @@ def cmd_run(agents: dict[str, Agent], state_dir: Path, args, out, *,
     agent = require_enabled(agents, args.agent)
     task = validate_task(args.task)
     idem_key = validate_idempotency_key(args.idempotency_key or uuid.uuid4().hex)
-    check_reasoning_only(agent)
+    check_worker_policy(agent)
     run_id, replayed = submit_run(agent, task, idem_key)
     record = {"id": uuid.uuid4().hex[:8], "agent": agent.name, "run_id": run_id,
               "idempotency_key": idem_key, "status": "started"}
@@ -405,6 +445,108 @@ def cmd_cancel(agents: dict[str, Agent], state_dir: Path, args, out) -> int:
     return EXIT_OK
 
 
+# ---------------------------------------------------------------- discovery
+
+def tailscale_status(binary: str) -> dict:
+    """Read `tailscale status --json`. Runs without a shell; reads only, changes nothing."""
+    try:
+        proc = subprocess.run([binary, "status", "--json"], capture_output=True, text=True,
+                              timeout=30, check=False)
+    except FileNotFoundError:
+        raise DelegateError(f"tailscale not found ({binary}); install Tailscale or pass --tailscale PATH") from None
+    except subprocess.TimeoutExpired:
+        raise DelegateError("tailscale status timed out") from None
+    if proc.returncode != 0:
+        raise DelegateError("tailscale status --json failed; is Tailscale running and logged in?")
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        raise DelegateError("could not parse tailscale status --json output") from None
+    if not isinstance(data, dict):
+        raise DelegateError("unexpected tailscale status --json output")
+    return data
+
+
+def probe_health(url: str) -> Optional[dict]:
+    """GET <url>/health without a key. Returns the payload only for a Hermes Agent API server."""
+    probe = Agent("probe", url, "", False, DISCOVER_TIMEOUT)
+    try:
+        resp = request(probe, "GET", "/health", auth=False)
+    except DelegateError:
+        return None
+    payload = resp.payload
+    if resp.status == 200 and isinstance(payload, dict) and payload.get("platform") == "hermes-agent":
+        return payload
+    return None
+
+
+def _slug(text: str) -> str:
+    slug = re.sub(r"[^a-z0-9-]+", "-", text.lower()).strip("-")[:32].strip("-")
+    return slug if NAME_RE.match(slug) else "worker"
+
+
+def discover(status: dict, probe: Callable[[str], Optional[dict]] = probe_health) -> list[dict]:
+    """Probe each online peer's HTTPS /health and return the Hermes workers found.
+
+    Self and offline peers are skipped. Only https://<MagicDNS name> is probed, and no
+    key is ever sent. Dropping a peer here does not change anything on the tailnet.
+    """
+    peers = status.get("Peer") or {}
+    items = list(peers.values()) if isinstance(peers, dict) else list(peers)
+    found = []
+    for peer in items:
+        if not isinstance(peer, dict) or peer.get("Online") is not True:
+            continue
+        dns = str(peer.get("DNSName") or "").rstrip(".")
+        if not dns:
+            continue
+        url = f"https://{dns}"
+        try:
+            validate_url(dns, url)
+        except DelegateError:
+            continue
+        health = probe(url)
+        if not isinstance(health, dict) or health.get("platform") != "hermes-agent":
+            continue  # only Hermes Agent API servers, never arbitrary HTTPS services
+        host = str(peer.get("HostName") or dns)
+        found.append({"host": host, "url": url, "os": str(peer.get("OS") or "-"),
+                      "version": str(health.get("version") or "-")})
+    return sorted(found, key=lambda w: w["host"].lower())
+
+
+def cmd_discover(agents: dict[str, Agent], args, out, *, probe: Optional[Callable] = None) -> int:
+    status = tailscale_status(args.tailscale)
+    workers = discover(status, probe=probe or probe_health)
+    registered = {a.url for a in agents.values()}
+    if not workers:
+        print("no Hermes API servers found on online tailnet peers.", file=out)
+        print("(each worker must serve its API over HTTPS with: tailscale serve --bg --https=443 http://127.0.0.1:8642)",
+              file=out)
+        return EXIT_OK
+    print(f"{'HOST':<28} {'OS':<10} {'VERSION':<12} {'REGISTERED':<11} URL", file=out)
+    taken = set(agents)
+    snippets = []
+    for worker in workers:
+        known = worker["url"] in registered
+        print(f"{worker['host']:<28} {worker['os']:<10} {worker['version']:<12} "
+              f"{'yes' if known else 'no':<11} {worker['url']}", file=out)
+        if known:
+            continue
+        name = _slug(worker["host"])
+        base, n = name, 2
+        while name in taken:
+            name = f"{base[:28]}-{n}"
+            n += 1
+        taken.add(name)
+        env_name = "HERMES_" + re.sub(r"[^A-Z0-9]", "_", name.upper()) + "_API_KEY"
+        snippets.append(f"  - name: {name}\n    url: {worker['url']}\n    key_env: {env_name}\n"
+                        "    enabled: false          # set true after: delegate.py health " + name)
+    if snippets:
+        print("\nAdd to your registry (disabled until you review and enable each one):\nagents:", file=out)
+        print("\n".join(snippets), file=out)
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="delegate.py", description=__doc__.split("\n")[0])
     parser.add_argument("--config", type=Path, default=None, help="registry path (default: ~/.hermes/delegation/agents.yaml)")
@@ -412,7 +554,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("list", help="show registered workers")
     p_health = sub.add_parser("health", help="check workers")
     p_health.add_argument("agents", nargs="*")
-    p_run = sub.add_parser("run", help="run a reasoning-only task on a worker")
+    p_discover = sub.add_parser("discover", help="find Hermes workers on your tailnet (read-only)")
+    p_discover.add_argument("--tailscale", default=os.environ.get("TAILSCALE_BIN", "tailscale"),
+                            help="path to the tailscale CLI (default: tailscale on PATH)")
+    p_run = sub.add_parser("run", help="run a task on a worker")
     p_run.add_argument("agent")
     p_run.add_argument("task")
     p_run.add_argument("--timeout", type=int, default=DEFAULT_WAIT, help="seconds to wait (default 600)")
@@ -429,8 +574,13 @@ def main(argv: Optional[list[str]] = None, out=sys.stdout, err=sys.stderr) -> in
     args = build_parser().parse_args(argv)
     try:
         config = args.config or default_config_path()
-        agents = load_registry(Path(config))
+        if args.command == "discover" and not Path(config).exists():
+            agents = {}  # discovery works before any registry exists
+        else:
+            agents = load_registry(Path(config))
         state_dir = home_dir()
+        if args.command == "discover":
+            return cmd_discover(agents, args, out)
         if args.command == "list":
             return cmd_list(agents, out)
         if args.command == "health":
