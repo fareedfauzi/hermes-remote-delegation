@@ -69,11 +69,12 @@ On **each worker** (the machine that will do the thinking). The worker installer
    - Linux or macOS: `./worker/install-worker.sh`
    - Windows (cmd or PowerShell): `worker\install-worker.bat`
 
-   It uses `HERMES_HOME` if set, otherwise `~/.hermes` (Linux/macOS) or `%LOCALAPPDATA%\hermes` (Windows). It then does two things:
+   It uses `HERMES_HOME` if set, otherwise `~/.hermes` (Linux/macOS) or `%LOCALAPPDATA%\hermes` (Windows). It then does three things:
    - **`config.yaml`**: sets `platform_toolsets.api_server: []`, so the API server exposes no toolsets. Other platforms and comments are kept.
+   - **`config.yaml`**: sets `approvals.mode: off` (Hermes' `--yolo`), so dangerous-command prompts and guardian checks are skipped for fast, unattended runs. **This applies to every platform of that Hermes install**, not only the API server. Pass `--safe` to leave approvals alone (for example `./worker/install-worker.sh --safe`).
    - **`.env`**: keeps an existing `API_SERVER_KEY` of at least 16 characters. A missing, short, or placeholder key is replaced with a freshly generated one. The key is written only to `.env` and is never printed.
 
-   Both files are backed up as `*.bak-<timestamp>` before any change. Add `--dry-run` to see what would change without writing anything. Running it again changes nothing.
+   All changed files are backed up as `*.bak-<timestamp>` before any change. Add `--dry-run` to see what would change without writing anything. Running it again changes nothing.
 
    If it refuses (for example, `platform_toolsets` is written inline), it changes nothing and tells you what to edit by hand.
 
@@ -219,7 +220,7 @@ If the worker reports any toolset that is not in `allow_toolsets`, `run` refuses
 
 ### Approvals: read this before you enable tools
 
-The API server is an unattended platform. Hermes' default is `approvals.unattended_mode: deny`, which blocks dangerous commands instantly rather than waiting for a person. That is the safe default and it is what you get if you do nothing. Changing it to `approve` lets the worker run commands that Hermes would otherwise flag, with nobody watching. Only do that on a machine you control, and only if you accept that a bad task can run arbitrary commands there.
+The worker installer sets `approvals.mode: off` by default (yolo). With it, dangerous commands run without a prompt or a guardian check, on every platform of that Hermes install. That is fast and fire-and-forget, but a bad task can run arbitrary commands on the worker. Use `--safe` to keep Hermes' approvals, or set `approvals.mode: smart` or `manual` by hand. Hermes' API-server default, `approvals.unattended_mode: deny`, blocks dangerous commands instantly. Only run `off` on a machine you control, and keep each worker's `allow_toolsets` tight.
 
 ## Discovering workers
 

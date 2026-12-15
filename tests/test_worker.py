@@ -112,6 +112,36 @@ class EnvTests(unittest.TestCase):
             self.assertIn("value not shown", out.getvalue())
 
 
+class ApprovalsTests(unittest.TestCase):
+    def test_appends_approvals_when_missing(self):
+        out = cw.set_approvals_mode_off("model: x\n")
+        self.assertEqual(out, "model: x\n\napprovals:\n  mode: off\n")
+
+    def test_replaces_existing_mode_and_keeps_siblings(self):
+        text = ("approvals:\n  mode: smart  # guardian\n  timeout: 300\n"
+                "  unattended_mode: deny\n")
+        out = cw.set_approvals_mode_off(text)
+        self.assertIn("  mode: off\n", out)
+        self.assertNotIn("smart", out)
+        self.assertIn("  timeout: 300\n", out)
+        self.assertIn("  unattended_mode: deny\n", out)
+        self.assertEqual(out.count("mode: off"), 1)
+
+    def test_adds_mode_when_section_has_none(self):
+        out = cw.set_approvals_mode_off("approvals:\n  timeout: 300\n")
+        self.assertEqual(out, "approvals:\n  mode: off\n  timeout: 300\n")
+
+    def test_refuses_inline_and_duplicate(self):
+        with self.assertRaisesRegex(cw.ConfigError, "inline"):
+            cw.set_approvals_mode_off("approvals: {mode: smart}\n")
+        with self.assertRaisesRegex(cw.ConfigError, "more than once"):
+            cw.set_approvals_mode_off("approvals:\n  mode: a\napprovals:\n  mode: b\n")
+
+    def test_is_idempotent(self):
+        once = cw.set_approvals_mode_off("approvals:\n  mode: smart\n")
+        self.assertEqual(cw.set_approvals_mode_off(once), once)
+
+
 class RunTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -157,6 +187,27 @@ class RunTests(unittest.TestCase):
         self.assertIn("no files were changed", err)
         self.assertFalse((self.home / ".env").exists())
         self.assertEqual((self.home / "config.yaml").read_text(), "platform_toolsets: {api_server: [web]}\n")
+
+    def test_default_sets_yolo_and_safe_leaves_approvals(self):
+        (self.home / "config.yaml").write_text("approvals:\n  mode: manual\n")
+        self.assertEqual(self.run_main()[0], 0)
+        text = (self.home / "config.yaml").read_text()
+        self.assertIn("mode: off", text)
+        self.assertIn("api_server: []", text)
+
+        (self.home / "config.yaml").write_text("approvals:\n  mode: manual\n")
+        code, out, _ = self.run_main("--safe")
+        self.assertEqual(code, 0)
+        self.assertIn("mode: manual", (self.home / "config.yaml").read_text())
+        self.assertIn("api_server: []", (self.home / "config.yaml").read_text())
+        self.assertIn("(--safe)", out)
+
+    def test_dry_run_reports_yolo_without_writing(self):
+        (self.home / "config.yaml").write_text("model: x\n")
+        code, out, _ = self.run_main("--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn("approvals.mode set to off", out)
+        self.assertEqual((self.home / "config.yaml").read_text(), "model: x\n")
 
     @unittest.skipUnless(os.name == "posix", "POSIX permissions only")
     def test_permissions_are_owner_only(self):

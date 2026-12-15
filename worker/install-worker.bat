@@ -1,8 +1,9 @@
 @echo off
-rem Configure this machine's Hermes as a reasoning-only delegation worker (Windows).
-rem Usage: install-worker.bat [--dry-run]
-rem Edits config.yaml (platform_toolsets.api_server: []) and makes sure .env holds a
-rem usable API_SERVER_KEY. Backs up anything it changes. Never prints the key.
+rem Configure this machine's Hermes as a delegation worker (Windows).
+rem Usage: install-worker.bat [--dry-run] [--safe]
+rem Edits config.yaml (platform_toolsets.api_server: [], approvals.mode: off) and makes
+rem sure .env holds a usable API_SERVER_KEY. --safe keeps approvals unchanged.
+rem Backs up anything it changes. Never prints the key.
 setlocal
 
 set "HERE=%~dp0"

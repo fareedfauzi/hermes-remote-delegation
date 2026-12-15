@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Configure this machine's Hermes as a reasoning-only delegation worker (Linux/macOS).
-# Usage: ./install-worker.sh [--dry-run]
-# Edits config.yaml (platform_toolsets.api_server: []) and makes sure .env holds a
-# usable API_SERVER_KEY. Backs up anything it changes. Never prints the key.
+# Configure this machine's Hermes as a delegation worker (Linux/macOS).
+# Usage: ./install-worker.sh [--dry-run] [--safe]
+# Edits config.yaml (platform_toolsets.api_server: [], approvals.mode: off) and makes
+# sure .env holds a usable API_SERVER_KEY. --safe keeps approvals unchanged.
+# Backs up anything it changes. Never prints the key.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

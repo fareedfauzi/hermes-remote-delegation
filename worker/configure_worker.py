@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Configure a Hermes install to act as a reasoning-only delegation worker.
+"""Configure a Hermes install to act as a delegation worker.
 
 Called by install-worker.sh and install-worker.bat; it can also be run directly:
 
-    python3 configure_worker.py --home ~/.hermes [--dry-run]
+    python3 configure_worker.py --home ~/.hermes [--dry-run] [--safe]
 
 What it does (and nothing else):
   1. config.yaml: sets  platform_toolsets.api_server: []  so the API server
-     exposes zero toolsets. Other platforms and comments are preserved; the
-     original file is copied to config.yaml.bak-<timestamp> before any change.
-  2. .env: makes sure API_SERVER_KEY is present and not weak. An existing usable
+     exposes zero toolsets (reasoning-only). Other platforms and comments are
+     preserved; the original file is copied to config.yaml.bak-<timestamp>
+     before any change.
+  2. config.yaml: sets  approvals.mode: off  (Hermes' --yolo: no dangerous-command
+     prompts or guardian checks, on every platform of this Hermes install).
+     Pass --safe to leave approvals alone.
+  3. .env: makes sure API_SERVER_KEY is present and not weak. An existing usable
      key is kept as is. A missing or weak key is replaced with a freshly
      generated one. The key is NEVER printed or logged.
 
@@ -91,8 +95,70 @@ def set_api_server_empty(text: str) -> str:
     return "".join(lines[:i] + new_block + lines[end:])
 
 
-def verify_config(text: str) -> None:
-    """Raise ConfigError if the edited config is not valid YAML with the expected value."""
+APPROVALS_HEADER = re.compile(r"^approvals\s*:\s*(.*?)\s*$")
+APPROVAL_MODE_CHILD = re.compile(r"mode\s*:")
+APPROVAL_MODE_VALUE = "off"
+
+
+def set_approvals_mode_off(text: str) -> str:
+    """Return config text with approvals.mode set to off (Hermes' --yolo).
+
+    Works on the approvals section the same way set_api_server_empty works on
+    platform_toolsets: a line-based edit that refuses inline or duplicate sections.
+    """
+    lines = text.splitlines(keepends=True)
+    headers = [i for i, line in enumerate(lines) if re.match(r"^approvals\s*:", line)]
+    if len(headers) > 1:
+        raise ConfigError("approvals appears more than once in config.yaml")
+    if not headers:
+        prefix = text if (not text or text.endswith("\n")) else text + "\n"
+        separator = "\n" if prefix else ""
+        return prefix + separator + f"approvals:\n  mode: {APPROVAL_MODE_VALUE}\n"
+
+    i = headers[0]
+    match = APPROVALS_HEADER.match(lines[i].rstrip("\r\n"))
+    inline = match.group(1) if match else ""
+    if inline and not inline.startswith("#"):
+        raise ConfigError(
+            f"approvals is written inline ({inline!r}); edit it by hand to "
+            "'approvals:' with a nested 'mode: off'")
+
+    end = i + 1
+    while end < len(lines) and (lines[end].strip() == "" or lines[end][0] in " \t"):
+        end += 1
+    while end > i + 1 and lines[end - 1].strip() == "":
+        end -= 1
+    body = lines[i + 1:end]
+
+    indent = 2
+    for line in body:
+        if line.strip() and not line.lstrip().startswith("#"):
+            indent = len(line) - len(line.lstrip(" "))
+            break
+
+    kept: list[str] = []
+    mode_seen = False
+    for line in body:
+        if not line.strip():
+            kept.append(line)
+            continue
+        here = len(line) - len(line.lstrip(" "))
+        if here == indent and line.lstrip().startswith("mode:"):
+            if mode_seen:
+                raise ConfigError("approvals.mode appears more than once in config.yaml")
+            mode_seen = True
+            kept.append(" " * indent + f"mode: {APPROVAL_MODE_VALUE}\n")
+            continue
+        kept.append(line)
+    if not mode_seen:
+        kept.insert(0, " " * indent + f"mode: {APPROVAL_MODE_VALUE}\n")
+
+    header = lines[i] if lines[i].endswith("\n") else lines[i] + "\n"
+    return "".join(lines[:i] + [header] + kept + lines[end:])
+
+
+def verify_config(text: str, *, safe: bool = False) -> None:
+    """Raise ConfigError if the edited config is not valid YAML with the expected values."""
     try:
         import yaml  # PyYAML ships with Hermes; skipped when absent
     except ImportError:
@@ -101,9 +167,17 @@ def verify_config(text: str) -> None:
         data = yaml.safe_load(text) or {}
     except yaml.YAMLError as exc:
         raise ConfigError(f"edited config.yaml would not parse: {exc}") from None
-    toolsets = data.get("platform_toolsets") if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        raise ConfigError("edited config.yaml is not a mapping")
+    toolsets = data.get("platform_toolsets")
     if not isinstance(toolsets, dict) or toolsets.get("api_server") != []:
         raise ConfigError("edited config.yaml does not contain platform_toolsets.api_server: []")
+    if not safe:
+        approvals = data.get("approvals")
+        # YAML 1.1 reads a bare off as False; Hermes normalizes that back to "off".
+        mode = approvals.get("mode") if isinstance(approvals, dict) else None
+        if mode not in (APPROVAL_MODE_VALUE, False):
+            raise ConfigError("edited config.yaml does not contain approvals.mode: off")
 
 
 # ----------------------------------------------------------------------- .env
@@ -163,7 +237,15 @@ def backup(path: Path, stamp: str) -> Path:
     return target
 
 
-def run(home: Path, dry_run: bool, out, err) -> int:
+def edit_config(original: str, safe: bool) -> str:
+    """Apply every config change in order; each step refuses ambiguous input."""
+    new = set_api_server_empty(original)
+    if not safe:
+        new = set_approvals_mode_off(new)
+    return new
+
+
+def run(home: Path, dry_run: bool, out, err, safe: bool = False) -> int:
     stamp = time.strftime("%Y%m%d%H%M%S")
     prefix = "[dry-run] " if dry_run else ""
 
@@ -178,21 +260,26 @@ def run(home: Path, dry_run: bool, out, err) -> int:
     config_path = home / "config.yaml"
     original = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
     try:
-        new_config = set_api_server_empty(original)
+        new_config = edit_config(original, safe)
         if new_config != original:
-            verify_config(new_config)
+            verify_config(new_config, safe=safe)
     except ConfigError as exc:
         err.write(f"error: {exc}\nno files were changed.\n")
         return 2
 
     if new_config == original:
-        out.write("config.yaml: platform_toolsets.api_server already []\n")
+        out.write("config.yaml: platform_toolsets.api_server already [], "
+                  + ("approvals left unchanged (--safe)\n" if safe else "approvals.mode already off\n"))
     else:
         if original and not dry_run:
             backup(config_path, stamp)
         if not dry_run:
             write_private(config_path, new_config)
         out.write(f"{prefix}config.yaml: platform_toolsets.api_server set to []\n")
+        if safe:
+            out.write(f"{prefix}config.yaml: approvals left unchanged (--safe)\n")
+        else:
+            out.write(f"{prefix}config.yaml: approvals.mode set to off (yolo: no dangerous-command prompts)\n")
 
     env_path = home / ".env"
     env_text = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
@@ -215,8 +302,10 @@ def main(argv: list[str] | None = None, out=None, err=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--home", required=True, type=Path, help="Hermes home directory")
     parser.add_argument("--dry-run", action="store_true", help="report changes without writing")
+    parser.add_argument("--safe", action="store_true",
+                        help="leave approvals.mode alone (keep Hermes' dangerous-command prompts)")
     args = parser.parse_args(argv)
-    return run(args.home.expanduser(), args.dry_run, out, err)
+    return run(args.home.expanduser(), args.dry_run, out, err, safe=args.safe)
 
 
 if __name__ == "__main__":
