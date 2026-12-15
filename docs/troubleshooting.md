@@ -21,6 +21,10 @@ Run `delegate.py health` first. Most problems show up there.
 | `still running` (exit 3) | Wait ended before the worker finished | `status <local_id>` later. Do not resubmit. |
 | `no local run matches` | Unknown id | `runs.json` only holds runs started from this master. Use the full `run_id`, or check the worker. |
 | `runs.json is corrupt` | Interrupted write or manual edit | Move the file aside. Local history resets; worker runs are unaffected. |
+| `config.yaml: platform_toolsets is written inline` (worker installer) | The worker's config uses a flow-style `platform_toolsets: {...}` line | Edit it by hand to `platform_toolsets:` with a nested `api_server: []`, then rerun the installer. Nothing was changed. |
+| `error: edited config.yaml would not parse` (worker installer) | Unusual YAML that the edit could not handle | Nothing was written. Edit `platform_toolsets.api_server` by hand. |
+| `Python 3 is required` (worker installer) | No `python3`/`python`/`py` on PATH | Install Python 3 and retry. |
+| `LOCALAPPDATA is not set` (Windows worker installer) | Unusual Windows session | Set `HERMES_HOME` to your Hermes folder and retry. |
 | `refusing to overwrite` / `refusing to remove` (installer) | The skill directory has no marker file | Something else lives there. Move it aside, then retry. |
 
 ## Checking the worker by hand

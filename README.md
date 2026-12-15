@@ -59,17 +59,24 @@ sequenceDiagram
 
 ## 2. Prepare the worker
 
-On **each worker** (the machine that will do the thinking):
+On **each worker** (the machine that will do the thinking). The worker installer does steps 1 and 2 for you. It does not restart Hermes.
 
-1. Set a strong API key in the worker's Hermes environment, then restart the gateway. Use `API_SERVER_KEY`, the variable the Hermes API Server reads. Keep it out of shell history and out of any file you commit.
-2. Turn off all toolsets for the API server platform, so workers are reasoning-only. In the worker's `config.yaml`:
+1. Run the worker installer from this repository's `worker/` folder:
 
-   ```yaml
-   platform_toolsets:
-     api_server: []
-   ```
+   - Linux or macOS: `./worker/install-worker.sh`
+   - Windows (cmd or PowerShell): `worker\install-worker.bat`
 
-   An explicit empty list is saved as a choice, so Hermes does not fall back to its default toolsets. However, Hermes can still re-add some non-configurable platform toolsets to an empty list. Do not assume the config line alone is enough: `delegate.py health` (step 6) reads the worker's live `/v1/toolsets` and is the actual check. Restart the worker afterwards.
+   It uses `HERMES_HOME` if set, otherwise `~/.hermes` (Linux/macOS) or `%LOCALAPPDATA%\hermes` (Windows). It then does two things:
+   - **`config.yaml`**: sets `platform_toolsets.api_server: []`, so the API server exposes no toolsets. Other platforms and comments are kept.
+   - **`.env`**: keeps an existing `API_SERVER_KEY` of at least 16 characters. A missing, short, or placeholder key is replaced with a freshly generated one. The key is written only to `.env` and is never printed.
+
+   Both files are backed up as `*.bak-<timestamp>` before any change. Add `--dry-run` to see what would change without writing anything. Running it again changes nothing.
+
+   If it refuses (for example, `platform_toolsets` is written inline), it changes nothing and tells you what to edit by hand.
+
+2. Restart the Hermes gateway so it reads the new `.env` and `config.yaml`.
+
+   An explicit empty list is saved as a choice, so Hermes does not fall back to its default toolsets. However, Hermes can still re-add some non-configurable platform toolsets to an empty list. Do not assume the config line alone is enough: `delegate.py health` (step 6) reads the worker's live `/v1/toolsets` and is the actual check.
 3. Confirm the API server is listening locally:
 
    ```bash
@@ -172,6 +179,8 @@ python3 -m unittest discover -s tests -v
 ```
 
 The tests start a local mock of the Hermes API Server endpoints on `127.0.0.1`. They need no network access and no real Hermes install. The mock covers auth failures, redirects, reasoning-only refusal, idempotent replay and conflict, timeout, and cancel.
+
+`worker/configure_worker.py` is the shared logic behind `install-worker.sh` and `install-worker.bat`. `tests/test_worker.py` covers its config and `.env` edits, dry run, backups, idempotence, and permissions. The `.bat` file has not been executed in this project's CI or on Windows; the `.sh` file is run in tests and by hand on Linux.
 
 ## Security
 
